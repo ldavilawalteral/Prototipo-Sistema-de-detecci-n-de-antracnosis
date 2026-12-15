@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Custom scanner animation */
+@keyframes laserSweep {
+  0% {
+    top: 0%;
+    opacity: 0.9;
+  }
+  50% {
+    top: 98%;
+    opacity: 0.9;
+  }
+  100% {
+    top: 0%;
+    opacity: 0.9;
+  }
+}
+
+.animate-laser {
+  animation: laserSweep 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Thermal Heatmap Gradient Overlay simulation */
+.gradcam-overlay {
+  mix-blend-mode: color-dodge;
+  background: radial-gradient(circle at 45% 55%, rgba(239, 68, 68, 0.85) 0%, rgba(245, 158, 11, 0.7) 25%, rgba(16, 185, 129, 0.45) 50%, rgba(59, 130, 246, 0.2) 75%, transparent 100%);
+}
+
+.gradcam-healthy-overlay {
+  mix-blend-mode: overlay;
+  background: radial-gradient(circle at 50% 50%, rgba(16, 185, 129, 0.6) 0%, rgba(59, 130, 246, 0.3) 50%, transparent 80%);
+}
+
+/* Print styles for field report generation */
+@media print {
+  body {
+    background: white !important;
+    color: black !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .page-break {
+    page-break-before: always;
+  }
+}
