@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # Registrar decodificador universal (incluye .heic / .heif de celulares)
 pillow_heif.register_heif_opener()
 
-app = FastAPI(title="MangoScan AI — FocoFoliar-Net API", version="3.0")
+app = FastAPI(title="MangoScan AI — Cascada Validador + FocoFoliar-Net", version="4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,32 +25,44 @@ app.add_middleware(
 
 IMG_HEIGHT = 240
 IMG_WIDTH = 320
-RUTA_MODELO = Path(__file__).parent / "modelo_antracnosis.keras"
+UMBRAL_MANGO = 0.75  # Umbral calibrado en validación
 
-# Cargar arquitectura propia FocoFoliar-Net (1,000 imágenes en campo)
-model = tf.keras.models.load_model(str(RUTA_MODELO), compile=False)
+BASE_DIR = Path(__file__).parent
+RUTA_VALIDADOR = BASE_DIR / "validador_mango.keras"
+RUTA_MODELO = BASE_DIR / "modelo_antracnosis.keras"
 
-# Submodelo para Grad-CAM sobre capa_gradcam_final (15x20) y logit (evita saturación sigmoidea)
+# 1. Cargar ambos modelos en memoria al iniciar el servidor
+validador_model = tf.keras.models.load_model(str(RUTA_VALIDADOR), compile=False)
+focofoliar_model = tf.keras.models.load_model(str(RUTA_MODELO), compile=False)
+
+# 2. Submodelo Grad-CAM sobre capa_gradcam_final (15x20) y logit de FocoFoliar-Net
 grad_model = tf.keras.Model(
-    inputs=model.inputs,
+    inputs=focofoliar_model.inputs,
     outputs=[
-        model.get_layer("capa_gradcam_final").output,
-        model.get_layer("logit").output,
+        focofoliar_model.get_layer("capa_gradcam_final").output,
+        focofoliar_model.get_layer("logit").output,
     ],
 )
 
 
 @tf.function(input_signature=[tf.TensorSpec((1, IMG_HEIGHT, IMG_WIDTH, 3), tf.float32)])
-def inferir_rapido(x):
-    return model(x, training=False)
+def inferir_validador(x):
+    return validador_model(x, training=False)
 
 
-# Precalentamiento del grafo para asegurar latencia mínima desde la primera solicitud
-_ = inferir_rapido(tf.zeros((1, IMG_HEIGHT, IMG_WIDTH, 3), dtype=tf.float32)).numpy()
+@tf.function(input_signature=[tf.TensorSpec((1, IMG_HEIGHT, IMG_WIDTH, 3), tf.float32)])
+def inferir_focofoliar(x):
+    return focofoliar_model(x, training=False)
+
+
+# 3. Precalentamiento de ambos grafos para garantizar baja latencia desde la primera foto
+_cero = tf.zeros((1, IMG_HEIGHT, IMG_WIDTH, 3), dtype=tf.float32)
+_ = inferir_validador(_cero).numpy()
+_ = inferir_focofoliar(_cero).numpy()
 
 
 def preprocesar_imagen_universal(contents: bytes) -> tuple[np.ndarray, bool]:
-    """Replica exactamente la Celda 1: tensor 240x320 RGB en rango [0, 255] sin dividir entre 255."""
+    """Convierte cualquier imagen al tensor 240x320 RGB en rango [0, 255] usado en ambos modelos."""
     try:
         image = Image.open(io.BytesIO(contents))
         image = ImageOps.exif_transpose(image)
@@ -60,7 +72,6 @@ def preprocesar_imagen_universal(contents: bytes) -> tuple[np.ndarray, bool]:
             detail="Archivo no reconocido como imagen válida (acepta JPG, PNG, WEBP, HEIC, BMP, TIFF).",
         )
 
-    # Manejar transparencias (PNG/WEBP) sobre fondo blanco
     if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
         fondo = Image.new("RGB", image.size, (255, 255, 255))
         img_rgba = image.convert("RGBA")
@@ -69,7 +80,6 @@ def preprocesar_imagen_universal(contents: bytes) -> tuple[np.ndarray, bool]:
     else:
         image = image.convert("RGB")
 
-    # Igualar orientación 4:3 del entrenamiento sin deformar hojas verticales
     es_vertical = image.height > image.width
     if es_vertical:
         image = image.rotate(90, expand=True)
@@ -84,7 +94,6 @@ def generar_gradcam_base64(img_array: np.ndarray, es_vertical: bool, alpha: floa
 
     with tf.GradientTape() as tape:
         conv_outputs, logit = grad_model(input_tensor, training=False)
-        # logit < 0 => Antracnosis; derivar -logit evita gradientes nulos por saturación sigmoidea
         puntaje_antracnosis = -logit[:, 0]
 
     grads = tape.gradient(puntaje_antracnosis, conv_outputs)
@@ -100,11 +109,9 @@ def generar_gradcam_base64(img_array: np.ndarray, es_vertical: bool, alpha: floa
     heatmap_colored = cv2.applyColorMap(np.uint8(255 * heatmap_resized), cv2.COLORMAP_JET)
     heatmap_colored = cv2.cvtColor(heatmap_colored, cv2.COLOR_BGR2RGB)
 
-    # Transparencia proporcional a la activación: conserva nítido el fondo de campo sin señal
     peso = (alpha * heatmap_resized)[..., None]
     superimposed = np.uint8(heatmap_colored * peso + img_array * (1 - peso))
 
-    # Devolver el mapa térmico a orientación vertical si la foto original era vertical
     if es_vertical:
         superimposed = np.array(Image.fromarray(superimposed).rotate(-90, expand=True))
 
@@ -116,7 +123,11 @@ def generar_gradcam_base64(img_array: np.ndarray, es_vertical: bool, alpha: floa
 
 @app.get("/")
 def health_check():
-    return {"status": "online", "modelo": "FocoFoliar-Net (1,000 imgs campo) - MangoScan AI"}
+    return {
+        "status": "online",
+        "modelo": "Cascada: Validador Hoja de Mango + FocoFoliar-Net - MangoScan AI",
+        "umbral_validador": UMBRAL_MANGO,
+    }
 
 
 @app.post("/predict")
@@ -126,11 +137,29 @@ async def predict_leaf(file: UploadFile = File(...)):
         img_array, es_vertical = preprocesar_imagen_universal(contents)
         input_tensor = tf.convert_to_tensor(np.expand_dims(img_array, axis=0), dtype=tf.float32)
 
-        # Medir inferencia pura en milisegundos (sin incluir lectura ni Grad-CAM)
-        inicio = time.perf_counter()
-        pred = inferir_rapido(input_tensor).numpy()[0][0]
-        fin = time.perf_counter()
-        tiempo_ms = round((fin - inicio) * 1000, 2)
+        # ETAPA 1: Validar si la fotografía corresponde a una hoja de mango
+        t0 = time.perf_counter()
+        prob_es_mango = float(inferir_validador(input_tensor).numpy()[0][0])
+        t_val_ms = (time.perf_counter() - t0) * 1000
+
+        if prob_es_mango < UMBRAL_MANGO:
+            return {
+                "estado": "no_valido",
+                "es_hoja_mango": False,
+                "diagnostico": "No es una hoja de mango",
+                "mensaje": "La imagen no corresponde a una hoja de mango. Enfoque claramente una hoja de mango e intente nuevamente.",
+                "nivel_confianza": round(1.0 - prob_es_mango, 4),
+                "probabilidad_mango": round(prob_es_mango, 4),
+                "tiempo_inferencia_ms": round(t_val_ms, 2),
+                "gradcam_url": None,
+            }
+
+        # ETAPA 2: Diagnóstico fitosanitario con FocoFoliar-Net
+        t1 = time.perf_counter()
+        pred = inferir_focofoliar(input_tensor).numpy()[0][0]
+        t_cls_ms = (time.perf_counter() - t1) * 1000
+
+        tiempo_total_ms = round(t_val_ms + t_cls_ms, 2)
 
         # {'Anthracnose': 0, 'Healthy': 1}
         prob_sana = float(pred)
@@ -147,9 +176,11 @@ async def predict_leaf(file: UploadFile = File(...)):
 
         return {
             "estado": "exito",
+            "es_hoja_mango": True,
             "diagnostico": diagnostico,
             "nivel_confianza": nivel_confianza,
-            "tiempo_inferencia_ms": tiempo_ms,
+            "probabilidad_mango": round(prob_es_mango, 4),
+            "tiempo_inferencia_ms": tiempo_total_ms,
             "gradcam_url": gradcam_url,
         }
 
